@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SystemConfiguration
 
 final class DirectRelay {
     static let shared = DirectRelay()
@@ -61,12 +62,52 @@ final class DirectRelay {
         return source
     }
 
+    // Read the current manual proxy settings each time the browser fetches PAC.
+    // The PAC URL installed by this app does not replace these manual values.
+    func proxyScript() -> String {
+        let settings = (SCDynamicStoreCopyProxies(nil) as? [String: Any]) ?? [:]
+        func string(_ value: Any) -> String {
+            let data = try! JSONSerialization.data(withJSONObject: [value], options: [.fragmentsAllowed])
+            return String(data: data, encoding: .utf8)!.dropFirst().dropLast().description
+        }
+        func proxy(_ prefix: String, _ kind: String) -> String? {
+            guard (settings[prefix + "Enable"] as? NSNumber)?.boolValue == true,
+                  let host = settings[prefix + "Proxy"] as? String,
+                  let port = settings[prefix + "Port"] as? NSNumber,
+                  port.intValue > 0, port.intValue <= 65535,
+                  !host.contains(where: { $0.isWhitespace || $0 == ";" }),
+                  !(host == "127.0.0.1" && port.intValue == 16555) else { return nil }
+            return kind + " " + host + ":" + port.stringValue
+        }
+        let socks = proxy("SOCKS", "SOCKS5")
+        let http = proxy("HTTP", "PROXY") ?? socks ?? "DIRECT"
+        let https = proxy("HTTPS", "PROXY") ?? socks ?? "DIRECT"
+        let exceptions = settings["ExceptionsList"] as? [String] ?? []
+        let simple = (settings["ExcludeSimpleHostnames"] as? NSNumber)?.boolValue ?? false
+        return """
+        function FindProxyForURL(url,host){
+          host=host.toLowerCase();
+          var targets=\(string(domains));
+          for(var i=0;i<targets.length;i++){
+            if(host===targets[i]||dnsDomainIs(host,'.'+targets[i]))return 'PROXY 127.0.0.1:16555';
+          }
+          if(host==='localhost'||host==='127.0.0.1'||host==='::1')return 'DIRECT';
+          if(\(simple ? "true" : "false")&&isPlainHostName(host))return 'DIRECT';
+          var exceptions=\(string(exceptions));
+          for(var j=0;j<exceptions.length;j++){
+            if(shExpMatch(host,exceptions[j])||host===exceptions[j]||dnsDomainIs(host,'.'+exceptions[j]))return 'DIRECT';
+          }
+          return url.toLowerCase().indexOf('https:')===0?\(string(https)):\(string(http));
+        }
+        """
+    }
+
     private func handle(_ client: Int32, pac: Bool) {
         defer { close(client) }
         setSocketOptions(client)
         guard let request = readHeader(client, max: 16_384) else { return }
         if pac {
-            let body = "function FindProxyForURL(url,host){host=host.toLowerCase();var d=['\(domains.joined(separator: "','"))'];for(var i=0;i<d.length;i++){if(host===d[i]||dnsDomainIs(host,'.'+d[i]))return 'PROXY 127.0.0.1:16555';}return 'DIRECT';}"
+            let body = proxyScript()
             guard request.hasPrefix("GET /proxy.pac ") else { sendAll(client, Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)); return }
             let response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
             sendAll(client, Array(response.utf8)); return
@@ -160,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 210))
-        status = NSTextField(labelWithString: "点击启动，让 B 站在当前网络直连。其他网站也将直接联网。")
+        status = NSTextField(labelWithString: "点击启动，让 B 站在当前网络直连。其他网站沿用系统手动代理。")
         status.frame = NSRect(x: 28, y: 126, width: 384, height: 44); status.lineBreakMode = .byWordWrapping
         button = NSButton(title: "启动", target: self, action: #selector(toggle)); button.frame = NSRect(x: 160, y: 65, width: 120, height: 36); button.bezelStyle = .rounded
         let note = NSTextField(labelWithString: "不需要 Speedcat。停止时会恢复此前的自动代理设置。")
@@ -174,13 +215,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     try DirectRelay.shared.start()
                     running = true; button.title = "停止并恢复"
-                    status.stringValue = "已恢复运行。B 站走本地直连，其余网站直接连接。"
+                    status.stringValue = "已恢复运行。B 站走本地直连，其余网站沿用系统手动代理。"
                 } catch { button.title = "恢复代理设置"; status.stringValue = "无法恢复运行：\(error.localizedDescription)" }
             } else {
                 button.title = "恢复代理设置"
                 status.stringValue = "检测到上次会话记录，请先检查并恢复代理设置。"
             }
         }
+        if CommandLine.arguments.contains("--start") && !running && !FileManager.default.fileExists(atPath: stateURL.path) { start() }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -221,7 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try NSDictionary(dictionary: ["service": service, "url": oldURL, "enabled": enabled]).write(to: stateURL)
             _ = try run("/usr/sbin/networksetup", ["-setautoproxyurl", service, pacURL])
             _ = try run("/usr/sbin/networksetup", ["-setautoproxystate", service, "on"])
-            running = true; button.title = "停止并恢复"; status.stringValue = "已启动。刷新浏览器访问 B 站；B 站走本地直连，其余网站直接连接。"
+            running = true; button.title = "停止并恢复"; status.stringValue = "已启动。刷新浏览器访问 B 站；B 站走本地直连，其余网站沿用系统手动代理。"
         } catch {
             DirectRelay.shared.stop()
             if FileManager.default.fileExists(atPath: stateURL.path) {
