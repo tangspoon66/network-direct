@@ -4,10 +4,8 @@ import SystemConfiguration
 
 final class DirectRelay {
     static let shared = DirectRelay()
-    private let queue = DispatchQueue(label: "local.bilidirect.listener", attributes: .concurrent)
     private var proxyFD: Int32 = -1
     private var pacFD: Int32 = -1
-    private var listeners: [DispatchSourceRead] = []
     private let domains = ["bilibili.com", "bilibili.tv", "bilivideo.com", "bilivideo.cn", "bilivideo.net", "biliapi.net", "biliapi.com", "bilicdn1.com", "hdslb.com", "nrd.nie.163.com"]
 
     func start() throws {
@@ -29,7 +27,6 @@ final class DirectRelay {
     }
 
     func stop() {
-        listeners.forEach { $0.cancel() }; listeners.removeAll()
         if proxyFD >= 0 { shutdown(proxyFD, SHUT_RDWR); close(proxyFD) }; if pacFD >= 0 { shutdown(pacFD, SHUT_RDWR); close(pacFD) }
         proxyFD = -1; pacFD = -1
     }
@@ -49,17 +46,6 @@ final class DirectRelay {
         }
         guard result == 0, Darwin.listen(fd, 64) == 0 else { close(fd); throw relayError("本地端口 \(port) 已被占用") }
         return fd
-    }
-
-    private func makeListener(_ fd: Int32, pac: Bool) -> DispatchSourceRead {
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in
-            guard let self else { return }
-            let client = accept(fd, nil, nil)
-            if client >= 0 { DispatchQueue.global(qos: .userInitiated).async { self.handle(client, pac: pac) } }
-        }
-        source.setCancelHandler {}
-        return source
     }
 
     // Read the current manual proxy settings each time the browser fetches PAC.
@@ -117,23 +103,27 @@ final class DirectRelay {
         guard parts.count >= 3, parts[0] == "CONNECT", let colon = parts[1].lastIndex(of: ":"), Int(parts[1][parts[1].index(after: colon)...]) == 443 else { sendAll(client, Array("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8)); return }
         let host = String(parts[1][..<colon]).lowercased()
         guard domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { sendAll(client, Array("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8)); return }
-        let upstream = socket(AF_INET, SOCK_STREAM, 0)
-        guard upstream >= 0 else { return }; defer { close(upstream) }
-        setSocketOptions(upstream)
-        var addr = addrinfo(); addr.ai_family = AF_INET; addr.ai_socktype = SOCK_STREAM
-        var result: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, "443", &addr, &result) == 0, let info = result else { return }
-        defer { freeaddrinfo(info) }
-        guard Darwin.connect(upstream, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else { return }
+        guard let upstream = connectHost(host) else {
+            sendAll(client, Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8)); return
+        }
+        defer { close(upstream) }
         sendAll(client, Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
-        guard let header = readExact(client, 5) else { return }
-        let length = Int(header[3]) << 8 | Int(header[4])
-        guard header[0] == 22, length > 0, length <= 18_432, let body = readExact(client, length) else { return }
-        let hostname = Array(host.utf8)
-        if let at = body.firstRange(of: hostname) {
-            let cut = at.lowerBound + max(1, hostname.count / 2)
-            sendAll(upstream, recordBytes(header, Array(body[..<cut])) + recordBytes(header, Array(body[cut...])))
-        } else { sendRecord(upstream, header, body) }
+        // Reassemble a ClientHello even when a browser spans TLS records.
+        var handshake = [UInt8]()
+        var version: [UInt8] = []
+        while handshake.count < 262_144 {
+            guard let header = readExact(client, 5), header[0] == 22 else { return }
+            if version.isEmpty { version = Array(header.prefix(3)) }
+            let length = Int(header[3]) << 8 | Int(header[4])
+            guard length > 0, length <= 18_432, let body = readExact(client, length) else { return }
+            handshake += body
+            if handshake.count >= 4 {
+                guard handshake[0] == 1 else { return }
+                let total = 4 + (Int(handshake[1]) << 16) + (Int(handshake[2]) << 8) + Int(handshake[3])
+                if handshake.count >= total { break }
+            }
+        }
+        guard let wire = Self.splitHello(handshake, host: host, version: version), sendAll(upstream, wire) else { return }
         bridge(client, upstream)
     }
 
@@ -154,30 +144,88 @@ final class DirectRelay {
         }
         return result
     }
-    private func sendAll(_ fd: Int32, _ bytes: [UInt8]) {
+    @discardableResult
+    private func sendAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
         bytes.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }; var offset = 0
-            while offset < bytes.count { let n = send(fd, base.advanced(by: offset), bytes.count-offset, 0); if n <= 0 { break }; offset += n }
+            guard let base = raw.baseAddress else { return true }; var offset = 0
+            while offset < bytes.count {
+                let n = send(fd, base.advanced(by: offset), bytes.count-offset, 0)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return false }; offset += n
+            }
+            return true
         }
     }
-    private func recordBytes(_ original: [UInt8], _ data: [UInt8]) -> [UInt8] {
-        [original[0], original[1], original[2], UInt8((data.count >> 8) & 255), UInt8(data.count & 255)] + data
-    }
-    private func sendRecord(_ fd: Int32, _ original: [UInt8], _ data: [UInt8]) {
-        sendAll(fd, recordBytes(original, data))
-    }
-    private func bridge(_ left: Int32, _ right: Int32) {
-        let group = DispatchGroup()
-        for (source, destination) in [(left, right), (right, left)] {
-            group.enter()
-            Thread.detachNewThread {
-                var buffer = [UInt8](repeating: 0, count: 65_536)
-                while true { let n = recv(source, &buffer, buffer.count, 0); if n <= 0 { break }; self.sendAll(destination, Array(buffer.prefix(n))) }
-                shutdown(destination, SHUT_WR); group.leave()
+
+    static func splitHello(_ body: [UInt8], host: String, version: [UInt8]) -> [UInt8]? {
+        guard version.count == 3, body.count >= 4, body.count <= 262_144 else { return nil }
+        let hostname = Array(host.utf8)
+        var boundaries = [Int]()
+        if let at = body.firstRange(of: hostname) { boundaries.append(at.lowerBound + max(1, hostname.count / 2)) }
+        boundaries.append(body.count)
+        var start = 0; var wire = [UInt8]()
+        for boundary in boundaries {
+            while start < boundary {
+                let end = min(boundary, start + 16_384); let count = end - start
+                wire += version + [UInt8(count >> 8), UInt8(count & 255)] + body[start..<end]
+                start = end
             }
         }
-        if group.wait(timeout: .now() + 120) == .timedOut {
-            shutdown(left, SHUT_RDWR); shutdown(right, SHUT_RDWR); group.wait()
+        return wire
+    }
+
+    private func connectHost(_ host: String) -> Int32? {
+        var hints = addrinfo(); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, "443", &hints, &result) == 0, let first = result else { return nil }
+        defer { freeaddrinfo(first) }
+        var current: UnsafeMutablePointer<addrinfo>? = first
+        let deadline = Date().addingTimeInterval(10)
+        while let info = current, Date() < deadline {
+            current = info.pointee.ai_next
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            if fd < 0 { continue }
+            setSocketOptions(fd)
+            let flags = fcntl(fd, F_GETFL, 0)
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            var connected = Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0
+            if !connected && errno == EINPROGRESS {
+                var item = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                if poll(&item, 1, Int32(min(3, max(0, deadline.timeIntervalSinceNow)) * 1000)) > 0 {
+                    var error: Int32 = 0; var size = socklen_t(MemoryLayout<Int32>.size)
+                    connected = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0
+                }
+            }
+            _ = fcntl(fd, F_SETFL, flags)
+            if connected { return fd }
+            close(fd)
+        }
+        return nil
+    }
+
+    // One poll loop per tunnel: no shared worker pool and no fixed lifetime.
+    // Refresh the idle deadline whenever either direction transfers data.
+    func bridge(_ left: Int32, _ right: Int32, idleSeconds: TimeInterval = 300) {
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var lastActivity = Date()
+        var leftOpen = true; var rightOpen = true
+        while leftOpen || rightOpen {
+            if Date().timeIntervalSince(lastActivity) >= idleSeconds { return }
+            var items = [pollfd(fd: leftOpen ? left : -1, events: Int16(POLLIN), revents: 0),
+                         pollfd(fd: rightOpen ? right : -1, events: Int16(POLLIN), revents: 0)]
+            let ready = items.withUnsafeMutableBufferPointer { poll($0.baseAddress, 2, 1000) }
+            if ready < 0 { if errno == EINTR { continue }; return }
+            for i in 0..<2 where items[i].revents != 0 {
+                let source = i == 0 ? left : right; let destination = i == 0 ? right : left
+                let n = recv(source, &buffer, buffer.count, 0)
+                if n > 0 {
+                    guard sendAll(destination, Array(buffer.prefix(n))) else { return }
+                    lastActivity = Date()
+                } else if n == 0 {
+                    if i == 0 { leftOpen = false } else { rightOpen = false }
+                    shutdown(destination, SHUT_WR)
+                } else if errno != EINTR { return }
+            }
         }
     }
     private func setSocketOptions(_ fd: Int32) {
